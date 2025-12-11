@@ -30,6 +30,7 @@ struct pool {
     struct lock lock;        /* Mutual exclusion. */
     struct bitmap *used_map; /* Bitmap of free pages. */
     uint8_t *base;           /* Base of pool. */
+    size_t next_fit_idx;     /* 다음 검색 시작 위치 */
 };
 
 /* Two pools: one for kernel data, one for user pages. */
@@ -41,6 +42,11 @@ static bool page_from_pool(const struct pool *, void *page);
 
 /* Current allocation mode. */
 static enum palloc_mode palloc_mode = PAL_FIRST_FIT;
+
+/* 과제 구현 */
+size_t palloc_next_fit(struct pool *pool, size_t page_cnt);
+size_t palloc_bext_fit(struct pool *pool, size_t page_cnt);
+size_t palloc_buddy(struct pool *pool, size_t page_cnt);
 
 /* Sets the allocation mode. */
 void
@@ -86,7 +92,22 @@ palloc_get_multiple(enum palloc_flags flags, size_t page_cnt)
         return NULL;
 
     lock_acquire(&pool->lock);
-    page_idx = bitmap_scan_and_flip(pool->used_map, 0, page_cnt, false);
+    switch (palloc_mode)
+    {
+    case PAL_FIRST_FIT:
+        page_idx = bitmap_scan_and_flip(pool->used_map, 0, page_cnt, false);
+        break;
+    case PAL_NEXT_FIT:
+        page_idx = palloc_next_fit(pool, page_cnt);
+        break;
+    case PAL_BEST_FIT:
+        page_idx = palloc_bext_fit(pool, page_cnt);
+        break;
+    case PAL_BUDDY:
+        // TODO: 구현
+        page_idx = palloc_buddy(pool, page_cnt);
+        break;
+    }
     lock_release(&pool->lock);
 
     if (page_idx != BITMAP_ERROR)
@@ -186,6 +207,7 @@ init_pool(struct pool *p, void *base, size_t page_cnt, const char *name)
     lock_init(&p->lock);
     p->used_map = bitmap_create_in_buf(page_cnt, base, bm_pages * PGSIZE);
     p->base = base + bm_pages * PGSIZE;
+    p->next_fit_idx = 0;
 }
 
 /* Returns true if PAGE was allocated from POOL,
@@ -199,3 +221,79 @@ page_from_pool(const struct pool *pool, void *page)
 
     return page_no >= start_page && page_no < end_page;
 }
+
+
+/* Next Fit 구현 */
+size_t palloc_next_fit(struct pool *pool, size_t page_cnt)
+{
+    size_t page_idx;
+    page_idx = bitmap_scan_and_flip(pool->used_map, pool->next_fit_idx, page_cnt, false);
+    
+    if (page_idx == BITMAP_ERROR) {
+        page_idx = bitmap_scan_and_flip(pool->used_map, 0, page_cnt, false);
+    }
+
+    if (page_idx != BITMAP_ERROR) {
+        pool->next_fit_idx = page_idx + page_cnt;
+        if (pool->next_fit_idx >= bitmap_size(pool->used_map)) {
+            pool->next_fit_idx = 0;
+        }
+    }
+    return page_idx;
+}
+
+/* Best Fit 구현 */
+size_t palloc_bext_fit(struct pool *pool, size_t page_cnt)
+{
+    size_t page_idx = BITMAP_ERROR;
+    size_t min_size = (size_t)-1;
+    size_t total_pages = bitmap_size(pool->used_map);
+    
+    size_t i = 0;
+    while (i < total_pages) {
+        if (!bitmap_test(pool->used_map, i)) {
+            // 연속된 빈 페이지 개수 계산
+            size_t hole_start = i;
+            size_t hole_size = 0;
+            
+            while (i < total_pages && !bitmap_test(pool->used_map, i)) {
+                hole_size++;
+                i++;
+            }
+            
+            // 요청한 크기 이상이고, 현재 best보다 작으면 갱신
+            if (hole_size >= page_cnt && hole_size < min_size) {
+                page_idx = hole_start;
+                min_size = hole_size;
+                
+                // 정확히 맞는 크기를 찾으면 즉시 반환
+                if (hole_size == page_cnt) {
+                    break;
+                }
+            }
+
+        } else {
+            i++;
+        }
+    }
+    
+    // best fit을 찾았으면 비트맵에 표시
+    if (page_idx != BITMAP_ERROR) {
+        bitmap_set_multiple(pool->used_map, page_idx, page_cnt, true);
+    }
+    
+    return page_idx;
+}
+            
+/* Buddy 구현 */
+size_t palloc_buddy(struct pool *pool, size_t page_cnt)
+{
+    size_t page_idx = BITMAP_ERROR;
+    
+    return page_idx;
+}
+
+
+/* 헬퍼 함수 */
+
+
