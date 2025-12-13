@@ -2,6 +2,7 @@
 #define THREADS_PALLOC_H
 
 #include <stddef.h>
+#include <list.h>
 
 /* How to allocate pages. */
 enum palloc_flags {
@@ -28,5 +29,13 @@ enum palloc_mode {
     PAL_BUDDY
 };
 void palloc_set_mode(enum palloc_mode mode);
+
+/* 버디 블록 */
+ struct buddy_block {
+    struct list_elem elem;
+    size_t page_idx;
+};
+
+#define MAX_ORDER 9
 
 #endif /* threads/palloc.h */

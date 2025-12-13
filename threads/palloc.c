@@ -30,11 +30,21 @@ struct pool {
     struct lock lock;        /* Mutual exclusion. */
     struct bitmap *used_map; /* Bitmap of free pages. */
     uint8_t *base;           /* Base of pool. */
-    size_t next_fit_idx;     /* 다음 검색 시작 위치 */
+    size_t next_fit_idx;     /* 다음 검색 시작 위치 */  
 };
 
 /* Two pools: one for kernel data, one for user pages. */
 static struct pool kernel_pool, user_pool;
+
+/* 버디 시스템 */
+static struct list kernel_buddy[MAX_ORDER + 1];
+static uint8_t *page_status;  // 상위 4비트: order, 하위 4비트: 플래그
+#define PAGE_FREE 0x01
+#define PAGE_ALLOCATED 0x00
+#define GET_ORDER(status) ((status) >> 4)
+#define GET_FLAG(status) ((status) & 0x0F)
+#define MAKE_STATUS(order, flag) (((order) << 4) | (flag))
+
 
 static void init_pool(struct pool *, void *base, size_t page_cnt,
                       const char *name);
@@ -47,6 +57,15 @@ static enum palloc_mode palloc_mode = PAL_FIRST_FIT;
 size_t palloc_next_fit(struct pool *pool, size_t page_cnt);
 size_t palloc_bext_fit(struct pool *pool, size_t page_cnt);
 size_t palloc_buddy(struct pool *pool, size_t page_cnt);
+
+/* 버디 */
+static void init_buddy (void);
+static bool buddy_split(size_t target_order);
+static void buddy_merge(struct buddy_block *b, size_t order);
+static void buddy_free(void *page, size_t order);
+static void* buddy_alloc(size_t order);
+
+
 
 /* Sets the allocation mode. */
 void
@@ -73,6 +92,7 @@ void palloc_init(size_t user_page_limit)
     init_pool(&kernel_pool, free_start, kernel_pages, "kernel pool");
     init_pool(&user_pool, free_start + kernel_pages * PGSIZE,
               user_pages, "user pool");
+    init_buddy();
 }
 
 /* Obtains and returns a group of PAGE_CNT contiguous free pages.
@@ -105,7 +125,7 @@ palloc_get_multiple(enum palloc_flags flags, size_t page_cnt)
         break;
     case PAL_BUDDY:
         // TODO: 구현
-        page_idx = palloc_buddy(pool, page_cnt);
+        page_idx = palloc_buddy(pool, page_cnt);        
         break;
     }
     lock_release(&pool->lock);
@@ -164,6 +184,20 @@ void palloc_free_multiple(void *pages, size_t page_cnt)
 
     ASSERT(bitmap_all(pool->used_map, page_idx, page_cnt));
     bitmap_set_multiple(pool->used_map, page_idx, page_cnt, false);
+
+    if (palloc_mode == PAL_BUDDY) {
+        size_t order = 0;
+        size_t required_pages = 1;
+        while (required_pages < page_cnt) {
+            required_pages <<= 1;
+            order++;
+        }
+        
+        if (order > MAX_ORDER) {
+            PANIC("Invalid page count for buddy free");
+        }
+        buddy_free(pages, order);
+    }
 }
 
 /* Frees the page at PAGE. */
@@ -284,16 +318,234 @@ size_t palloc_bext_fit(struct pool *pool, size_t page_cnt)
     
     return page_idx;
 }
-            
+
+#include "tests/threads/tests.h"
+
 /* Buddy 구현 */
 size_t palloc_buddy(struct pool *pool, size_t page_cnt)
 {
-    size_t page_idx = BITMAP_ERROR;
+    size_t order = 0;
+    size_t required_pages = 1;
+    while (required_pages < page_cnt) {
+        required_pages <<= 1;
+        order++;
+    }
+    
+    if (order > MAX_ORDER) { 
+        return BITMAP_ERROR;
+    }
+
+    /* buddy_alloc 사용 */
+    void *pages = buddy_alloc(order);
+    if (pages == NULL) {
+        return BITMAP_ERROR;
+    }
+    
+    /* 페이지 인덱스 계산 */
+    size_t page_idx = ((uint8_t *)pages - pool->base) / PGSIZE;
+    
+    /* 비트맵에 할당 표시 */
+    bitmap_set_multiple(pool->used_map, page_idx, required_pages, true);
     
     return page_idx;
 }
 
+/* 초기화 */
+static void
+init_buddy (void)
+{
+    struct pool *pool = &kernel_pool;
+    size_t total_pages = bitmap_size(pool->used_map);
+    
+    /* 페이지 상태 배열 할당 */
+    page_status = malloc(total_pages * sizeof(uint8_t));
+    if (page_status == NULL) {
+        PANIC("Cannot allocate page_status array");
+    }
+    memset(page_status, PAGE_ALLOCATED, total_pages);
+    
+    /* 리스트 초기화 */
+    for (size_t i = 0; i <= MAX_ORDER; i++) {
+        list_init(&kernel_buddy[i]);
+    }
+   
+    size_t curr_page_idx = 0;
+    
+    while (curr_page_idx < total_pages) {
+        /* 현재 위치에서 만들 수 있는 가장 큰 정렬된 블록 찾기 */
+        int order = MAX_ORDER;
+        size_t order_pages;
+        
+        while (order >= 0) {
+            order_pages = (1 << order);
+            /* 정렬 조건과 크기 조건 모두 만족 */
+            if ((curr_page_idx & (order_pages - 1)) == 0 && 
+                curr_page_idx + order_pages <= total_pages) {
+                break;
+            }
+            order--;
+        }
+        
+        if (order < 0) break;
+        
+        /* 페이지 헤더에 메타데이터 생성 */
+        uint8_t *page_addr = pool->base + curr_page_idx * PGSIZE;
+        struct buddy_block *block = (struct buddy_block *)page_addr;
+        
+        block->page_idx = curr_page_idx;
+        page_status[curr_page_idx] = MAKE_STATUS(order, PAGE_FREE);
+        
+        list_push_back(&kernel_buddy[order], &block->elem);
+        
+        curr_page_idx += order_pages;
+    }
+}
+/* 블록 분할 - 재귀 제거 및 최적화 */
+static bool 
+buddy_split(size_t target_order)
+{
+    if (target_order >= MAX_ORDER || target_order == 0) {
+        return false;
+    }
 
-/* 헬퍼 함수 */
+    /* 상위 order부터 사용 가능한 블록 찾기 */
+    size_t order = target_order + 1;
+    while (order <= MAX_ORDER && list_empty(&kernel_buddy[order])) {
+        order++;
+    }
+    
+    if (order > MAX_ORDER) {
+        return false;  /* 사용 가능한 블록 없음 */
+    }
 
+    /* order부터 target_order까지 순차적으로 분할 */
+    while (order > target_order) {
+        struct list_elem *e = list_pop_front(&kernel_buddy[order]);
+        if (e == NULL) {
+            return false;
+        }
 
+        struct buddy_block *block = list_entry(e, struct buddy_block, elem);
+        size_t page_idx = block->page_idx;
+        
+        order--;  /* 한 단계 작은 블록으로 분할 */
+        size_t half_size = 1 << order;
+        
+        /* 왼쪽 블록: 기존 위치 재사용 */
+        struct buddy_block *left_block = block;
+        left_block->page_idx = page_idx;
+        page_status[page_idx] = MAKE_STATUS(order, PAGE_FREE);
+        list_push_back(&kernel_buddy[order], &left_block->elem);
+        
+        /* 오른쪽 블록: 새 위치에 생성 */
+        size_t right_page_idx = page_idx + half_size;
+        uint8_t *right_addr = kernel_pool.base + right_page_idx * PGSIZE;
+        struct buddy_block *right_block = (struct buddy_block *)right_addr;
+        right_block->page_idx = right_page_idx;
+        page_status[right_page_idx] = MAKE_STATUS(order, PAGE_FREE);
+        list_push_back(&kernel_buddy[order], &right_block->elem);
+    }
+    
+    return true;
+}
+
+/* 블록 병합 - 해시 테이블 대신 page_status 활용 */
+static void 
+buddy_merge(struct buddy_block *b, size_t order)
+{
+    size_t current_page_idx = b->page_idx;
+    
+    while (order < MAX_ORDER) {
+        size_t block_size = 1 << order;
+        
+        /* 버디 페이지 인덱스 계산 (XOR 연산) */
+        size_t buddy_page_idx = current_page_idx ^ block_size;
+        
+        /* 범위 체크 */
+        size_t total_pages = bitmap_size(kernel_pool.used_map);
+        if (buddy_page_idx >= total_pages) {
+            break;
+        }
+        
+        /* page_status로 빠른 체크 */
+        uint8_t buddy_status = page_status[buddy_page_idx];
+        if (GET_FLAG(buddy_status) != PAGE_FREE || GET_ORDER(buddy_status) != order) {
+            /* 버디가 free가 아니거나 다른 order면 병합 불가 */
+            break;
+        }
+        
+        /* 리스트에서 버디 제거 */
+        uint8_t *buddy_addr = kernel_pool.base + buddy_page_idx * PGSIZE;
+        struct buddy_block *buddy_block = (struct buddy_block *)buddy_addr;
+        list_remove(&buddy_block->elem);
+        
+        /* 병합: 낮은 인덱스가 새 블록의 시작 */
+        size_t merged_page_idx = current_page_idx & ~block_size;  /* 비트 연산으로 최적화 */
+        
+        current_page_idx = merged_page_idx;
+        order++;
+        
+        /* 상태 업데이트 */
+        page_status[merged_page_idx] = MAKE_STATUS(order, PAGE_FREE);
+    }
+    
+    /* 최종 블록을 free list에 추가 */
+    uint8_t *final_addr = kernel_pool.base + current_page_idx * PGSIZE;
+    struct buddy_block *final_block = (struct buddy_block *)final_addr;
+    final_block->page_idx = current_page_idx;
+    page_status[current_page_idx] = MAKE_STATUS(order, PAGE_FREE);
+    
+    list_push_back(&kernel_buddy[order], &final_block->elem);
+}
+
+static void *
+buddy_alloc(size_t order)
+{
+    if (order > MAX_ORDER) {
+        return NULL;
+    }
+    
+    /* 해당 order에 블록이 없으면 분할 */
+    if (list_empty(&kernel_buddy[order])) {
+        if (!buddy_split(order)) {
+            return NULL;  /* 메모리 부족 */
+        }
+    }
+    
+    /* 블록 할당 */
+    struct list_elem *e = list_pop_front(&kernel_buddy[order]);
+    if (e == NULL) {
+        return NULL;
+    }
+    
+    struct buddy_block *block = list_entry(e, struct buddy_block, elem);
+    size_t page_idx = block->page_idx;
+    
+    /* 상태 업데이트 */
+    page_status[page_idx] = MAKE_STATUS(order, PAGE_ALLOCATED);
+    
+    return kernel_pool.base + page_idx * PGSIZE;
+}
+
+/* 블록 해제 */
+static void
+buddy_free(void *page, size_t order)
+{
+    if (page == NULL || order > MAX_ORDER) {
+        return;
+    }
+    
+    size_t page_idx = ((uint8_t *)page - kernel_pool.base) / PGSIZE;
+    
+    /* 상태 확인 */
+    if (GET_FLAG(page_status[page_idx]) == PAGE_FREE) {
+        PANIC("Double free detected");
+    }
+    
+    /* 페이지 헤더에 메타데이터 재생성 */
+    struct buddy_block *block = (struct buddy_block *)page;
+    block->page_idx = page_idx;
+    
+    /* 병합 시도 */
+    buddy_merge(block, order);
+}
